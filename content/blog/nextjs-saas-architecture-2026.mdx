@@ -1,0 +1,146 @@
+---
+title: "Next.js SaaS Architecture in 2026: What We've Learned After 20 Projects"
+excerpt: "After shipping 20+ Next.js SaaS products, here's the opinionated architecture we keep returning to — and why."
+date: "2026-04-08"
+author: "Alex Mercer"
+category: "Architecture"
+readTime: "11 min read"
+---
+
+The Next.js ecosystem has matured dramatically over the past two years. App Router is stable and battle-tested. Server Components are well understood. The patterns that were experimental in 2024 are now table stakes in 2026.
+
+After shipping more than 20 SaaS products on Next.js, we've developed an opinionated architecture that we return to consistently. This is that architecture — what it looks like, why we chose it, and where the tradeoffs are.
+
+## The Stack
+
+```
+Next.js App Router (TypeScript)
+├── tRPC — type-safe API layer
+├── Prisma — ORM with PostgreSQL
+├── Auth.js (NextAuth) — authentication
+├── Zustand — client state management
+├── Resend — transactional email
+├── Stripe — payments
+└── Vercel — deployment
+```
+
+This is our default "SaaS starter kit" mental model. Every project deviates in some way, but this is the baseline.
+
+## Application Structure
+
+```
+app/
+├── (auth)/
+│   ├── login/
+│   └── register/
+├── (dashboard)/
+│   ├── layout.tsx      # Dashboard shell with sidebar
+│   ├── overview/
+│   └── settings/
+├── (marketing)/
+│   ├── layout.tsx      # Marketing shell with navbar/footer
+│   ├── page.tsx        # Homepage
+│   └── pricing/
+└── api/
+    └── trpc/
+        └── [trpc]/
+            └── route.ts
+```
+
+Route groups let you co-locate layouts without affecting the URL structure. This is how we separate the marketing site (public, static-ish) from the authenticated dashboard (dynamic, user-specific).
+
+## Why tRPC Over REST
+
+We went back and forth on this for a long time. tRPC isn't for every project — if you're building a public API consumed by mobile clients or third parties, REST or GraphQL makes more sense. But for a SaaS product where the frontend and backend are co-located in the same Next.js codebase, tRPC is significantly better developer experience.
+
+The key benefit: **end-to-end type safety with zero boilerplate.** Prisma gives you typed database queries. tRPC propagates those types all the way to your React components. You change a field in your database schema and TypeScript tells you everywhere that breaks — before you run the app.
+
+```typescript
+// server/routers/projects.ts
+export const projectsRouter = router({
+  list: protectedProcedure
+    .input(z.object({ workspaceId: z.string() }))
+    .query(async ({ ctx, input }) => {
+      return ctx.db.project.findMany({
+        where: { workspaceId: input.workspaceId, userId: ctx.session.user.id },
+        orderBy: { updatedAt: "desc" },
+      });
+    }),
+});
+
+// components/ProjectList.tsx
+const { data: projects } = trpc.projects.list.useQuery({ workspaceId });
+// `projects` is fully typed — no schema duplication, no manual type imports
+```
+
+## Server Components vs Client Components
+
+The mental model we use: **server by default, client when needed.**
+
+Server Components are the right choice for:
+- Data fetching (they can be async)
+- Static or rarely-changing content
+- SEO-critical pages
+
+Client Components are needed when:
+- You need browser APIs (localStorage, window)
+- You need interactivity (click handlers, form inputs, hover states)
+- You need React hooks (useState, useEffect, etc.)
+
+A common mistake: wrapping entire pages in `"use client"` because you need interactivity somewhere in the tree. Instead, push the `"use client"` boundary as deep as possible. A page can be a Server Component that fetches data, and delegate interactivity to small leaf components.
+
+```tsx
+// app/(dashboard)/projects/page.tsx — Server Component
+async function ProjectsPage({ searchParams }) {
+  const projects = await db.project.findMany(...);  // Direct DB access
+  return (
+    <div>
+      <ProjectList projects={projects} />  {/* Server Component */}
+      <CreateProjectButton />              {/* "use client" */}
+    </div>
+  );
+}
+```
+
+## Multi-Tenancy
+
+Almost every SaaS we build is multi-tenant. The question is always: subdomain per tenant, or path-based routing?
+
+**Our default is path-based** (`app.example.com/acme/dashboard`) because it's simpler to implement, works on all deployment platforms, and doesn't require DNS configuration per tenant.
+
+For workspace isolation, we enforce a consistent pattern:
+
+1. Every protected procedure verifies the user belongs to the workspace they're accessing
+2. Database queries always include `workspaceId` — never just `userId`
+3. Prisma's `whereInput` extension validates this at the ORM level
+
+```typescript
+// prisma/extensions/workspace-guard.ts
+export const workspaceGuardExtension = Prisma.defineExtension({
+  query: {
+    $allModels: {
+      async findMany({ args, query, model }) {
+        // Ensure workspaceId is always present for workspace-scoped models
+        if (WORKSPACE_SCOPED_MODELS.includes(model) && !args.where?.workspaceId) {
+          throw new Error(`workspaceId required for ${model} queries`);
+        }
+        return query(args);
+      },
+    },
+  },
+});
+```
+
+## What We'd Do Differently
+
+After 20 projects, here's what I wish we'd done earlier:
+
+1. **Extract a shared UI component library sooner.** Our button, input, modal, and table components are now extracted into a private npm package. Every project starts from this, not from scratch.
+
+2. **Standardize error handling from day one.** We now use a `ServiceError` class with typed error codes. The first 10 projects had inconsistent error shapes that made the frontend messy.
+
+3. **Write integration tests, not just unit tests.** Testing individual functions is fine. But the bugs that actually bite you in production are integration failures — auth middleware not protecting a route, a webhook not updating the right record. We now write integration tests against a test database for every critical path.
+
+4. **Instrument early.** Adding Sentry and custom metrics after launch is painful. We now add instrumentation in week 1 of every project.
+
+The architecture is never finished. But these patterns have consistently produced codebases that are maintainable, testable, and understandable by anyone who joins the project six months after launch. That's the actual measure of a good architecture.

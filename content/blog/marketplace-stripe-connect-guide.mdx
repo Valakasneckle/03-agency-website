@@ -1,0 +1,187 @@
+---
+title: "The Complete Guide to Stripe Connect for Two-Sided Marketplaces"
+excerpt: "Stripe Connect is powerful and confusing. Here's everything we've learned building marketplace payment flows from scratch."
+date: "2026-03-15"
+author: "Alex Mercer"
+category: "Payments"
+readTime: "13 min read"
+---
+
+Stripe Connect is the right choice for marketplace payments. It's also one of the most complex integrations in the Stripe product line, with three different account types, five different charge flows, and enough edge cases to fill a small textbook.
+
+This is the guide I wish existed when we started building marketplace platforms. It covers the core concepts, the decisions you'll need to make, and the implementation patterns we've standardized on.
+
+## The Three Account Types
+
+Stripe Connect gives providers three ways to hold funds:
+
+**Standard accounts** — Providers create and own their own Stripe accounts. They see Stripe branding, manage their own dashboard, and handle disputes directly with Stripe. Easiest to implement, but providers must go through Stripe's full onboarding.
+
+**Express accounts** — Providers create a Stripe-hosted account with a simplified Stripe UI. Your platform controls the branding and most of the user experience, but Stripe handles KYC and compliance. This is what most marketplaces use.
+
+**Custom accounts** — You control everything. Full white-label, full responsibility. Stripe never appears to your providers. Requires the most implementation work and puts compliance responsibility on you.
+
+**Our default: Express accounts.** The simplified onboarding, Stripe's handled KYC, and the reasonable developer experience make it the right choice for most marketplace MVPs.
+
+## The Four Charge Types
+
+This is where most developers get confused. Stripe Connect has multiple ways to move money:
+
+**Direct charges** — Charge is made directly on the connected account. Platform takes a fee. Simple, but provider sees Stripe fees.
+
+**Destination charges** — Charge is made on the platform account, funds are transferred to the connected account. Platform is the merchant of record.
+
+**Separate charges and transfers** — Charge the customer on the platform, transfer funds manually later. Maximum flexibility, more complex.
+
+**On-behalf-of** — Charge on behalf of the connected account. Connected account is merchant of record, Stripe fees are charged to them.
+
+**Our default: Destination charges with `application_fee_amount`.** Clean, straightforward, and gives you the platform fee handling without needing to manage manual transfers.
+
+```typescript
+// Creating a destination charge
+const paymentIntent = await stripe.paymentIntents.create({
+  amount: 5000, // $50.00
+  currency: "usd",
+  payment_method: paymentMethodId,
+  confirm: true,
+  transfer_data: {
+    destination: providerStripeAccountId,
+  },
+  application_fee_amount: 500, // $5.00 platform fee (10%)
+});
+```
+
+## Onboarding Providers: The Account Link Flow
+
+Before a provider can receive payouts, they need to complete Stripe's KYC onboarding. Here's the flow:
+
+```typescript
+// 1. Create the connected account
+const account = await stripe.accounts.create({
+  type: "express",
+  country: "US",
+  email: provider.email,
+  capabilities: {
+    card_payments: { requested: true },
+    transfers: { requested: true },
+  },
+  business_profile: {
+    mcc: "7299", // Services - not elsewhere classified
+    url: `https://yourplatform.com/providers/${provider.id}`,
+  },
+});
+
+// Save account.id to your database
+await db.provider.update({
+  where: { id: provider.id },
+  data: { stripeAccountId: account.id },
+});
+
+// 2. Create account link for onboarding
+const accountLink = await stripe.accountLinks.create({
+  account: account.id,
+  refresh_url: `${process.env.NEXT_PUBLIC_URL}/dashboard/stripe/refresh`,
+  return_url: `${process.env.NEXT_PUBLIC_URL}/dashboard/stripe/complete`,
+  type: "account_onboarding",
+});
+
+// Redirect provider to accountLink.url
+```
+
+The provider completes KYC on Stripe's hosted page, then returns to your `return_url`. Check their account status via webhook — don't rely on the redirect URL alone.
+
+## Webhooks: The Bit Everyone Gets Wrong
+
+Webhook handling is where most marketplace integrations have reliability issues. Common mistakes:
+
+1. **Not verifying webhook signatures** — Always verify with `stripe.webhooks.constructEvent`
+2. **Synchronous webhook processing** — Long webhook handlers time out. Queue the work, return 200 immediately.
+3. **Not handling duplicate events** — Stripe may send the same event multiple times. Store processed event IDs and skip duplicates.
+4. **Missing `connect: true` for Connect webhooks** — Connected account events need a separate webhook endpoint registered with `connect: true`.
+
+```typescript
+// app/api/webhooks/stripe/route.ts
+export async function POST(req: Request) {
+  const body = await req.text();
+  const signature = req.headers.get("stripe-signature")!;
+
+  let event: Stripe.Event;
+  try {
+    event = stripe.webhooks.constructEvent(
+      body,
+      signature,
+      process.env.STRIPE_WEBHOOK_SECRET!
+    );
+  } catch {
+    return new Response("Invalid signature", { status: 400 });
+  }
+
+  // Check for duplicate processing
+  const existing = await db.processedWebhook.findUnique({
+    where: { stripeEventId: event.id },
+  });
+  if (existing) return new Response("Already processed", { status: 200 });
+
+  // Queue async processing
+  await jobQueue.add("process-stripe-event", { event });
+
+  // Mark as processed
+  await db.processedWebhook.create({
+    data: { stripeEventId: event.id, type: event.type },
+  });
+
+  return new Response("OK", { status: 200 });
+}
+```
+
+## Handling Refunds on Split Payments
+
+Refunds on destination charges are more complex than single-party refunds. You need to reverse the transfer as well as refunding the original charge.
+
+```typescript
+async function refundBooking(paymentIntentId: string, amount: number) {
+  const paymentIntent = await stripe.paymentIntents.retrieve(paymentIntentId, {
+    expand: ["latest_charge.transfer"],
+  });
+
+  const transfer = (paymentIntent.latest_charge as Stripe.Charge)
+    .transfer as Stripe.Transfer;
+
+  // Reverse the transfer first
+  await stripe.transfers.createReversal(transfer.id, {
+    amount,
+    refund_application_fee: true,
+  });
+
+  // Then refund the original charge
+  await stripe.refunds.create({
+    payment_intent: paymentIntentId,
+    amount,
+    refund_application_fee: false, // Already handled in transfer reversal
+  });
+}
+```
+
+## The Payout Schedule Question
+
+By default, Stripe pays out connected accounts on their own schedule (daily, weekly, or manual depending on account settings). For marketplaces, you typically want to control this.
+
+Options:
+- **Instant payouts** — Provider can request a payout immediately (for a fee). Good for gig economy platforms.
+- **Manual payouts** — You trigger payouts programmatically. Maximum control, more complexity.
+- **Delayed payouts** — Hold funds for N days after service completion (dispute window). Required for service marketplaces where quality can only be assessed after delivery.
+
+We default to a 7-day delay for service marketplaces. The platform holds the funds in escrow (on the platform Stripe account), releases after the delay or upon explicit confirmation by the customer.
+
+## Testing the Full Flow
+
+Stripe has a comprehensive set of test cards and scenarios. The ones we use most often in marketplace testing:
+
+- `4242424242424242` — Successful payment
+- `4000000000009995` — Insufficient funds
+- `4000002500003155` — Requires 3D Secure authentication
+- `4000000000000077` — Charge succeeds, refund fails
+
+For connected account testing, create test accounts using the Stripe dashboard or API, complete onboarding in test mode, and run the full charge → transfer → payout cycle before going to production.
+
+Stripe Connect is complex, but it's the right tool for marketplace payments. The compliance handling alone — KYC, AML, payout reporting — would take months to build independently. Take the time to understand these patterns before you start coding and you'll save yourself significant pain in production.

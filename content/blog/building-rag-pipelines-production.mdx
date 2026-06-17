@@ -1,0 +1,124 @@
+---
+title: "Building RAG Pipelines That Actually Work in Production"
+excerpt: "Most RAG demos work great on 10 documents. Here's what breaks at 100,000 — and how to fix it before you deploy."
+date: "2026-05-20"
+author: "Lena Kovacs"
+category: "AI Engineering"
+readTime: "9 min read"
+---
+
+Retrieval-Augmented Generation (RAG) is one of the most powerful patterns for building AI applications that require domain-specific knowledge. The demos are compelling. The production reality is messier.
+
+After building RAG systems for clients across healthcare, legal, and sales enablement, we've accumulated a set of hard-won lessons about what breaks at scale — and what to do about it.
+
+## The Gap Between Demo and Production
+
+A typical RAG demo involves:
+
+1. Load 20 PDFs into a vector database
+2. Embed a query
+3. Retrieve top-k chunks
+4. Pass to GPT-4 with a prompt
+5. Get a good answer
+
+This works beautifully — until you add 100,000 documents, multiple user types, query diversity, and a latency budget.
+
+## Problem 1: Chunking Strategy Matters More Than You Think
+
+Most tutorials use fixed-size chunking (e.g., 512 tokens). This is fine for homogeneous text, but breaks down when your corpus includes tables, code blocks, numbered lists, and headings.
+
+**What we do instead:**
+
+- Use semantic chunking based on document structure (headers, paragraphs, list items) where possible
+- For PDFs with complex layouts, use a dedicated parser like `unstructured` or `pdfplumber` with custom post-processing
+- Always include overlapping context (10–15% overlap) between adjacent chunks to avoid losing meaning at boundaries
+- Store chunk metadata: source document, page number, section heading, creation date — you'll need this for citations and filtering
+
+```typescript
+interface Chunk {
+  id: string;
+  content: string;
+  embedding: number[];
+  metadata: {
+    source: string;
+    pageNumber?: number;
+    sectionTitle?: string;
+    documentDate?: string;
+  };
+}
+```
+
+## Problem 2: Naive Vector Search Has Poor Precision
+
+Cosine similarity on raw embeddings is a good starting point. But for complex queries, you need a hybrid approach.
+
+**Hybrid retrieval (BM25 + vector):** Combine lexical search (BM25) with vector similarity. Lexical search excels at exact keyword matches; vector search excels at semantic similarity. The combination handles both.
+
+pgvector with a BM25 extension gives you this in pure Postgres without adding another service dependency.
+
+```sql
+-- Hybrid search combining vector similarity + text search
+SELECT id, content, metadata,
+  (1 - (embedding <=> $1)) * 0.7 + ts_rank(to_tsvector(content), query) * 0.3 AS score
+FROM document_chunks, to_tsquery($2) query
+WHERE to_tsvector(content) @@ query OR (embedding <=> $1) < 0.5
+ORDER BY score DESC
+LIMIT 20;
+```
+
+**Reranking:** After retrieving 20 candidates, use a cross-encoder reranker (Cohere Rerank or a self-hosted `ms-marco` model) to score relevance with full query-chunk context. This dramatically improves precision.
+
+## Problem 3: Context Window Management
+
+At production scale you'll hit the LLM context window ceiling. A naive approach of stuffing all retrieved chunks into the prompt fails when:
+
+- Retrieved chunks are redundant (multiple chunks from the same section)
+- The total token count exceeds your model's limit
+- Irrelevant chunks "dilute" the answer
+
+**Our approach:**
+
+1. Deduplicate retrieved chunks by parent document with MMR (Maximal Marginal Relevance)
+2. Score chunks by estimated relevance decay (newer documents get a slight boost for time-sensitive queries)
+3. Truncate gracefully: fill context window from most relevant → least, stop before limit
+4. Include the source map in your prompt: tell the LLM which chunk came from which document
+
+## Problem 4: Latency
+
+A full RAG pipeline — embedding query, vector search, reranking, LLM generation — can take 4–8 seconds. Acceptable for asynchronous use cases; not acceptable for a chat interface.
+
+**Mitigation strategies:**
+
+- Cache embeddings for common queries (Redis with a 1-hour TTL)
+- Pre-warm the embedding model (don't cold-start on first request)
+- Stream the LLM response — start showing output as tokens arrive
+- Use a faster/cheaper model for retrieval (e.g., `text-embedding-3-small` instead of large)
+- Consider async pre-indexing: when a new document is uploaded, index it in a background job, not in the request path
+
+## Problem 5: Evaluation
+
+How do you know your RAG system is actually answering correctly? Most teams skip this step and rely on vibes.
+
+We use a simple evaluation harness:
+
+1. **Golden dataset:** 50–100 question/expected-answer pairs, created by domain experts
+2. **Retrieval precision:** What % of retrieved chunks are relevant to the question?
+3. **Answer faithfulness:** Does the generated answer contain claims not supported by the retrieved context? (Use GPT-4 as evaluator with a structured prompt)
+4. **Answer relevance:** Does the answer actually address the question asked?
+
+Run this suite on every prompt change and every chunking strategy change. It'll save you from shipping regressions.
+
+## The Production Checklist
+
+Before deploying a RAG system, we verify:
+
+- [ ] Chunking strategy tested on representative sample of production documents
+- [ ] Hybrid retrieval (BM25 + vector) implemented
+- [ ] Reranking model integrated
+- [ ] Evaluation harness with golden dataset passing
+- [ ] Latency acceptable (< 3s P95 with streaming)
+- [ ] Fallback behavior defined for low-confidence retrievals
+- [ ] Source citation included in all responses
+- [ ] PII handling reviewed (are we storing sensitive document content in vector DB?)
+
+RAG is a powerful pattern. But like any powerful tool, the gap between "it works" and "it works reliably in production at scale" is significant. Treat it with the same engineering rigor you'd apply to any other production system.
